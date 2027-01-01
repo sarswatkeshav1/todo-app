@@ -25,11 +25,23 @@ function createTaskElement(text, isCompleted) {
   span.textContent = text;
   if (isCompleted) span.classList.add('completed');
 
-  span.addEventListener('click', function() {
-    span.classList.toggle('completed');
-    saveTasks();
-  });
+   span.tabIndex = 0;
+  span.setAttribute('role', 'button');
+  span.setAttribute('aria-pressed', isCompleted);
 
+  function toggleTask() {
+    const done = span.classList.toggle('completed');
+    span.setAttribute('aria-pressed', done);
+    saveTasks();
+  }
+
+  span.addEventListener('click', toggleTask);
+  span.addEventListener('keydown', function(e) {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      toggleTask();
+    }
+  });
   const deleteBtn = document.createElement('button');
   deleteBtn.textContent = '✕';
   deleteBtn.classList.add('delete-btn');
