@@ -55,6 +55,12 @@ function saveTasks() {
 }
 
 function loadTasks() {
-  const tasks = JSON.parse(localStorage.getItem('tasks')) || [];
+  let tasks = [];
+  try {
+    const saved = JSON.parse(localStorage.getItem('tasks'));
+    if (Array.isArray(saved)) tasks = saved;
+  } catch {
+    console.warn('Saved tasks could not be read.');
+  }
   tasks.forEach(task => createTaskElement(task.text, task.completed));
 }
