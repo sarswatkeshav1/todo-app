@@ -1,0 +1,127 @@
+name: Daily improvement
+on:
+  schedule:
+    - cron: "30 13 * * *" # 7:00 p.m. IST
+  workflow_dispatch:
+
+concurrency:
+  group: daily-improvement
+  cancel-in-progress: false
+
+permissions: {}
+
+jobs:
+  propose: # has the Claude credential, cannot write to the repo, cannot run commands
+    if: github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      issues: read
+    outputs:
+      base: ${{ steps.base.outputs.sha }}
+      changed: ${{ steps.patch.outputs.changed }}
+      result: ${{ steps.claude.outputs.structured_output }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 30
+          persist-credentials: false
+      - id: base
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+      - name: Collect context
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir .context
+          echo ".context/" >> .git/info/exclude
+          {
+            echo "# Recent commits"; git log --oneline -20
+            echo "# Owner's open issues"
+            gh issue list --author "$GITHUB_REPOSITORY_OWNER" --limit 10 --json number,title,body
+          } > .context/notes.md
+      - id: claude
+        uses: anthropics/claude-code-action@bbf0250c9672175517039bce8e01e0ec1dfc7b23 # v1.0.298
+        with:
+          anthropic_api_key: ${{ secrets.ANTHROPIC_API_KEY }}
+          claude_code_oauth_token: ${{ secrets.CLAUDE_CODE_OAUTH_TOKEN }}
+          github_token: ${{ github.token }}
+          prompt: Follow .github/prompts/daily-improvement.md exactly.
+          claude_args: |
+            --model claude-sonnet-5-6
+            --max-turns 30
+            --permission-mode default
+            --allowedTools Read,Glob,Grep,Edit,Write
+            --disallowedTools Bash,WebFetch,WebSearch
+            --json-schema '{"type":"object","properties":{"decision":{"enum":["change","skip"]},"commit_subject":{"type":"string"},"why":{"type":"string"},"interview_sentence":{"type":"string"}},"required":["decision","commit_subject","why","interview_sentence"]}'
+      - id: patch
+        env:
+          RESULT: ${{ steps.claude.outputs.structured_output }}
+        run: |
+          if [[ $(jq -r .decision <<<"$RESULT") != change ]]; then
+            echo "Skipped: $(jq -r .why <<<"$RESULT")" >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          git add -A
+          git diff --cached --binary --no-renames > "$RUNNER_TEMP/change.patch"
+          if [[ ! -s $RUNNER_TEMP/change.patch ]]; then
+            echo "Skipped: no file changes." >> "$GITHUB_STEP_SUMMARY"; exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+      - if: steps.patch.outputs.changed == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: change
+          path: ${{ runner.temp }}/change.patch
+
+  verify: # runs the new code, with no secrets and no write access
+    needs: propose
+    if: needs.propose.outputs.changed == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      digest: ${{ steps.digest.outputs.sha256 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.propose.outputs.base }}
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: change
+          path: ${{ runner.temp }}
+      - id: digest # taken before any new code runs
+        run: echo "sha256=$(sha256sum "$RUNNER_TEMP/change.patch" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+      - run: bash .github/scripts/verify.sh "$RUNNER_TEMP/change.patch"
+      - if: failure()
+        run: echo "Skipped, a required check failed. Nothing was committed." >> "$GITHUB_STEP_SUMMARY"
+
+  publish: # can write, runs no application or test code
+    needs: [propose, verify]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.propose.outputs.base }}
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: change
+          path: ${{ runner.temp }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BASE_SHA: ${{ needs.propose.outputs.base }}
+          BRANCH: ${{ github.event.repository.default_branch }}
+          RESULT: ${{ needs.propose.outputs.result }}
+          DIGEST: ${{ needs.verify.outputs.digest }}
+        run: |
+          echo "$DIGEST  $RUNNER_TEMP/change.patch" | sha256sum -c -
+          bash .github/scripts/publish.sh "$RUNNER_TEMP/change.patch"
